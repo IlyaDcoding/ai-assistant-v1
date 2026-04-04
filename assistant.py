@@ -1,22 +1,26 @@
 import os
+from langchain_ollama import ChatOllama
 import whisper
 import torch
 import logging
 import transformers
 from dotenv import load_dotenv
+from faster_whisper import WhisperModel
+from operator import itemgetter
 
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
 # Базовые компоненты для сборки цепочек (LCEL)
-from langchain_huggingface import HuggingFaceEndpoint, HuggingFaceEmbeddings
+#from langchain_huggingface import HuggingFaceEndpoint, HuggingFaceEmbeddings
+from langchain_ollama import OllamaEmbeddings
 from langchain_community.document_loaders import PyPDFLoader, DirectoryLoader, TextLoader
 from langchain_community.vectorstores import FAISS
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnablePassthrough
-from langchain_huggingface import ChatHuggingFace
+#from langchain_huggingface import ChatHuggingFace
 
 load_dotenv() # Загружает токены из .env
 
@@ -34,12 +38,14 @@ os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
 
 # --- 1. НАСТРОЙКИ ---
-HF_TOKEN = os.getenv("HF_TOKEN")
+#HF_TOKEN = os.getenv("HF_TOKEN")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 
 # --- 2. ПОДГОТОВКА RAG (Внешние данные) ---
 # Эмбеддинги нужны в любом случае (и для поиска в готовой базе, и для создания новой)
-embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+embeddings = OllamaEmbeddings(
+    model="mxbai-embed-large"
+)
 INDEX_PATH = "faiss_index"
 
 if os.path.exists(INDEX_PATH):
@@ -76,7 +82,7 @@ else:
         print(f"📄 Загружено объектов: {len(loaded_docs)}")
         
         # Нарезка на фрагменты
-        splitter = RecursiveCharacterTextSplitter(chunk_size=1500, chunk_overlap=200)
+        splitter = RecursiveCharacterTextSplitter(chunk_size=600, chunk_overlap=100)
         splits = splitter.split_documents(loaded_docs)
         print(f"✂️ Создано фрагментов текста: {len(splits)}")
         
@@ -95,16 +101,10 @@ retriever = vectorstore.as_retriever(search_kwargs={"k": 8})
 
 # --- 3. СОЗДАНИЕ ЦЕПОЧЕК (Пункт 7 ТЗ: 2 цепочки) ---
 # Создаем базовый эндпоинт
-llm_engine = HuggingFaceEndpoint(
-    repo_id="Qwen/Qwen2.5-7B-Instruct", 
-    huggingfacehub_api_token=HF_TOKEN,
-    # НЕ указываем task="text-generation", чтобы не конфликтовать с провайдером
-    temperature=0.1, # Для технических инструкций лучше ставить 0.1, чтобы не "фантазировал"
-    max_new_tokens=512,
-)
+#было ещё max_tokens, но он не поддерживается в Ollama, так что убрал. Если нужно ограничить длину ответа, можно сделать это на уровне шаблона или парсера.
 
 # Оборачиваем его в чат-модель (это решит проблему с 'conversational')
-llm = ChatHuggingFace(llm=llm_engine)
+llm = ChatOllama(model="qwen2.5:14b", temperature=0.3)
 
 
 # Функция для склейки документов в один текст
@@ -141,7 +141,12 @@ generation_chain = prompt | llm | StrOutputParser()
 
 # Итоговая цепочка (Chain 1 | Chain 2)
 full_rag_chain = (
-    {"context": retriever, "question": RunnablePassthrough()}
+    {
+        # Берем значение по ключу "question" и отдаем его ретриверу
+        "context": itemgetter("question") | retriever, 
+        # Просто пробрасываем вопрос дальше для промпта
+        "question": itemgetter("question") 
+    }
     | prompt
     | llm
     | StrOutputParser()
@@ -149,7 +154,12 @@ full_rag_chain = (
 
 # --- 4. WHISPER (Аудио модальность) ---
 print("Загружаем Whisper...")
-audio_model = whisper.load_model("base")
+# Модель medium идеально влезет в твои 16Гб VRAM вместе с Qwen
+whisper_model = WhisperModel("medium", device="cuda", compute_type="float16")
+
+def transcribe(audio_path):
+    segments, _ = whisper_model.transcribe(audio_path, language="ru")
+    return "".join([s.text for s in segments])
 
 # --- 5. ТЕЛЕГРАМ БОТ ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -172,23 +182,33 @@ async def handle_any(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = await update.message.reply_text("⏳ Распознаю голос...")
         file = await context.bot.get_file(update.message.voice.file_id)
         await file.download_to_drive("voice.ogg")
-        result = audio_model.transcribe("voice.ogg", language="ru", fp16=False)
+        result = transcribe("voice.ogg")
         user_input = result["text"]
         await msg.edit_text(f"🎤 Вы сказали: {user_input}")
     else:
         user_input = update.message.text
+        if not user_input:
+            return # Игнорируем пустые сообщения
 
     # Показываем статус "печатает" (Исправлено для v20+)
-    await context.bot.send_chat_action(chat_id=update.effective_message.chat_id, action="typing")
+    #await context.bot.send_chat_action(chat_id=update.effective_message.chat_id, action="typing")
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
 
-    # Запуск RAG-цепочки
+# Запуск RAG-цепочки (ключ "question" должен совпадать с ключом в full_rag_chain)
     try:
-        response = full_rag_chain.invoke(user_input)
-        await update.message.reply_text(response)
+        # Передаем словарь с ключом "question" 
+        response = full_rag_chain.invoke({"question": user_input}) 
+        
+        # Если response возвращает объект (BaseMessage), берем только текст
+        # Безопасное извлечение текста (на случай, если парсер не сработал)
+        final_text = response.content if hasattr(response, 'content') else str(response)
+        
+        await update.message.reply_text(final_text)
     except Exception as e:
+        import traceback
         print(f"Ошибка цепочки: {e}")
+        traceback.print_exc() # Это выведет в консоль подробности, где именно сбой
         await update.message.reply_text("Извини, произошла ошибка при генерации ответа.")
-
 
 
 if __name__ == "__main__":
